@@ -6,37 +6,49 @@ import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { getJson, type LogRow } from "@/lib/api";
 import { fmtTime } from "@/lib/format";
+import { readCache, writeCache } from "@/lib/pageCache";
 
 const KIND_TEXT: Record<string, string> = {
   scene: "场景",
   model: "模型",
   tool: "工具",
   retrieval: "检索",
+  crash: "崩溃",
+  wechat_read: "读微信",
+  asr: "转写",
 };
 
 function today() {
   return new Date().toISOString().slice(0, 10);
 }
 
+type LogCache = { from: string; to: string; logs: LogRow[]; hint: string; more: boolean };
+
 export function LogsPage() {
   const navigate = useNavigate();
-  const [from, setFrom] = useState(today);
-  const [to, setTo] = useState(today);
-  const [logs, setLogs] = useState<LogRow[] | null>(null);
-  const [hint, setHint] = useState("");
+  const cached = readCache<LogCache>("logs");
+  const [from, setFrom] = useState(cached?.from ?? today);
+  const [to, setTo] = useState(cached?.to ?? today);
+  const [logs, setLogs] = useState<LogRow[] | null>(cached?.logs ?? null);
+  const [hint, setHint] = useState(cached?.hint ?? "");
+  const [more, setMore] = useState(cached?.more ?? false);
   const [error, setError] = useState("");
 
-  async function load() {
+  async function load(earlier = false) {
     setError("");
-    setHint("");
+    if (!earlier) setHint("");
+    const query = new URLSearchParams({ from, to });
+    if (earlier && logs?.length) query.set("before", logs[logs.length - 1].at);
     try {
-      const data = await getJson<{ logs: LogRow[] }>(
-        `/v1/logs?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
-      );
-      setLogs(data.logs);
-      setHint(data.logs.length ? "" : "这段时间没有附带场景的日志");
+      const data = await getJson<{ logs: LogRow[]; more: boolean }>(`/v1/logs?${query}`);
+      const nextLogs = earlier ? [...(logs ?? []), ...data.logs] : data.logs;
+      const nextHint = nextLogs.length ? "" : "这段时间没有附带场景的日志";
+      setLogs(nextLogs);
+      setMore(data.more);
+      setHint(nextHint);
+      writeCache("logs", { from, to, logs: nextLogs, hint: nextHint, more: data.more });
     } catch {
-      setLogs(null);
+      if (!earlier) setLogs(null);
       setError("读取失败");
     }
   }
@@ -82,6 +94,11 @@ export function LogsPage() {
           ))}
         </TableBody>
       </Table>
+      {more ? (
+        <Button type="button" variant="outline" className="mt-3" onClick={() => void load(true)}>
+          更早
+        </Button>
+      ) : null}
     </div>
   );
 }

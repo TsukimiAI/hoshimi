@@ -9,7 +9,7 @@ docker compose up -d
 python3.12 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 cp .env.example .env
-# 填两把不同的密钥后
+# 填上报密钥后
 set -a && source .env && set +a
 pnpm --dir web install --ignore-workspace
 pnpm --dir web build

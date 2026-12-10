@@ -8,7 +8,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { getJson, type ModelCall, type Replay, type Span, type TraceDetail } from "@/lib/api";
 import { fmtMs, fmtNum, pretty, statusText } from "@/lib/format";
-import { isSharedSession, purposeText } from "@/lib/labels";
+import { isSharedSession, purposeText, tagText } from "@/lib/labels";
 import { cn } from "@/lib/utils";
 
 const SPAN_COLOR: Record<string, string> = {
@@ -120,6 +120,8 @@ function Models({ models }: { models: ModelCall[] }) {
             {model.errorKind ? ` · ${model.errorKind}` : ""}
             {model.httpStatus ? ` ${model.httpStatus}` : ""}
           </span>
+          {model.errorMessage ? <pre className="w-full rounded-md border bg-white p-2.5 whitespace-pre-wrap">{model.errorMessage}</pre> : null}
+          {model.stack ? <pre className="w-full rounded-md border bg-white p-2.5 whitespace-pre-wrap">{model.stack}</pre> : null}
         </div>
       ))}
     </section>
@@ -203,6 +205,8 @@ function PropsPane({ span, models }: { span: Span | undefined; models: ModelCall
           </div>
         ))}
       </dl>
+      {span.errorMessage ? <pre className="mt-3 rounded-md border bg-white p-2.5 whitespace-pre-wrap">{span.errorMessage}</pre> : null}
+      {span.stack ? <pre className="mt-3 rounded-md border bg-white p-2.5 whitespace-pre-wrap">{span.stack}</pre> : null}
       <Models models={models} />
     </div>
   );
@@ -214,6 +218,7 @@ export function TracePage() {
   const [models, setModels] = useState<ModelCall[]>([]);
   const [replay, setReplay] = useState<Replay>({ scenes: [], replays: [] });
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [tags, setTags] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<number | null>(null);
   const [view, setView] = useState("tree");
@@ -234,6 +239,7 @@ export function TracePage() {
         setSpans(trace.spans || []);
         setModels(trace.models || []);
         setSessionId(trace.sessionId ?? null);
+        setTags(trace.tags ?? []);
         setReplay({ scenes: nextReplay.scenes || [], replays: nextReplay.replays || [] });
       })
       .catch(() => {
@@ -262,6 +268,7 @@ export function TracePage() {
             同会话
           </Link>
         ) : null}
+        {tags.length ? <span className="text-muted-foreground">{tags.map(tagText).join(" ")}</span> : null}
         {spans.length || models.length ? <Badge variant={ok ? "ok" : "bad"}>{statusText(ok)}</Badge> : null}
         {spans.length ? <span className="text-muted-foreground">{fmtMs(total)}</span> : null}
         {models.length ? <span className="text-muted-foreground">{fmtNum(tokens)} token</span> : null}

@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { getJson, type AlertRow, type CrashRow, type FailureRow } from "@/lib/api";
 import { fmtTime } from "@/lib/format";
+import { readCache, writeCache } from "@/lib/pageCache";
 
 const RULE_TEXT: Record<string, string> = {
   crash_devices: "崩溃设备",
@@ -20,30 +21,70 @@ function today() {
   return new Date().toISOString().slice(0, 10);
 }
 
+type IncidentCache = {
+  from: string;
+  to: string;
+  crashes: CrashRow[];
+  failures: FailureRow[];
+  alerts: AlertRow[];
+  moreCrashes: boolean;
+  moreFailures: boolean;
+  moreAlerts: boolean;
+};
+
 export function IncidentsPage() {
   const navigate = useNavigate();
-  const [from, setFrom] = useState(today);
-  const [to, setTo] = useState(today);
-  const [crashes, setCrashes] = useState<CrashRow[] | null>(null);
-  const [failures, setFailures] = useState<FailureRow[] | null>(null);
-  const [alerts, setAlerts] = useState<AlertRow[] | null>(null);
+  const cached = readCache<IncidentCache>("incidents");
+  const [from, setFrom] = useState(cached?.from ?? today);
+  const [to, setTo] = useState(cached?.to ?? today);
+  const [crashes, setCrashes] = useState<CrashRow[] | null>(cached?.crashes ?? null);
+  const [failures, setFailures] = useState<FailureRow[] | null>(cached?.failures ?? null);
+  const [alerts, setAlerts] = useState<AlertRow[] | null>(cached?.alerts ?? null);
+  const [moreCrashes, setMoreCrashes] = useState(cached?.moreCrashes ?? false);
+  const [moreFailures, setMoreFailures] = useState(cached?.moreFailures ?? false);
+  const [moreAlerts, setMoreAlerts] = useState(cached?.moreAlerts ?? false);
   const [error, setError] = useState("");
 
-  async function load() {
+  async function load(kind: "all" | "crashes" | "failures" | "alerts" = "all") {
     setError("");
-    const query = `from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+    const incidentQuery = new URLSearchParams({ from, to });
+    const alertQuery = new URLSearchParams({ from, to });
+    if (kind === "crashes" && crashes?.length) incidentQuery.set("crashBefore", crashes[crashes.length - 1].at);
+    if (kind === "failures" && failures?.length) incidentQuery.set("failureBefore", failures[failures.length - 1].at);
+    if (kind === "alerts" && alerts?.length) alertQuery.set("before", alerts[alerts.length - 1].at);
     try {
       const [incidentData, alertData] = await Promise.all([
-        getJson<{ crashes: CrashRow[]; failures: FailureRow[] }>(`/v1/incidents?${query}`),
-        getJson<{ alerts: AlertRow[] }>(`/v1/alerts?${query}`),
+        getJson<{ crashes: CrashRow[]; failures: FailureRow[]; moreCrashes: boolean; moreFailures: boolean }>(`/v1/incidents?${incidentQuery}`),
+        getJson<{ alerts: AlertRow[]; more: boolean }>(`/v1/alerts?${alertQuery}`),
       ]);
-      setCrashes(incidentData.crashes);
-      setFailures(incidentData.failures);
-      setAlerts(alertData.alerts);
+      const nextCrashes = kind === "crashes" ? [...(crashes ?? []), ...incidentData.crashes] : kind === "all" ? incidentData.crashes : crashes ?? [];
+      const nextFailures = kind === "failures" ? [...(failures ?? []), ...incidentData.failures] : kind === "all" ? incidentData.failures : failures ?? [];
+      const nextAlerts = kind === "alerts" ? [...(alerts ?? []), ...alertData.alerts] : kind === "all" ? alertData.alerts : alerts ?? [];
+      const nextMoreCrashes = kind === "failures" || kind === "alerts" ? moreCrashes : incidentData.moreCrashes;
+      const nextMoreFailures = kind === "crashes" || kind === "alerts" ? moreFailures : incidentData.moreFailures;
+      const nextMoreAlerts = kind === "crashes" || kind === "failures" ? moreAlerts : alertData.more;
+      setCrashes(nextCrashes);
+      setFailures(nextFailures);
+      setAlerts(nextAlerts);
+      setMoreCrashes(nextMoreCrashes);
+      setMoreFailures(nextMoreFailures);
+      setMoreAlerts(nextMoreAlerts);
+      writeCache("incidents", {
+        from,
+        to,
+        crashes: nextCrashes,
+        failures: nextFailures,
+        alerts: nextAlerts,
+        moreCrashes: nextMoreCrashes,
+        moreFailures: nextMoreFailures,
+        moreAlerts: nextMoreAlerts,
+      });
     } catch {
-      setCrashes(null);
-      setFailures(null);
-      setAlerts(null);
+      if (kind === "all") {
+        setCrashes(null);
+        setFailures(null);
+        setAlerts(null);
+      }
       setError("读取失败");
     }
   }
@@ -86,11 +127,16 @@ export function IncidentsPage() {
           ))}
         </TableBody>
       </Table>
+      {moreCrashes ? (
+        <Button type="button" variant="outline" className="mt-3" onClick={() => void load("crashes")}>
+          更早
+        </Button>
+      ) : null}
       <h2 className="mt-8 mb-2 text-base font-semibold">模型失败</h2>
       <Table>
         <TableHeader>
           <TableRow>
-            {["时间", "用途", "模型", "错误", "状态", "设备"].map((column) => (
+            {["时间", "用途", "模型", "错误", "状态", "正文", "设备"].map((column) => (
               <TableHead key={column}>{column}</TableHead>
             ))}
           </TableRow>
@@ -107,11 +153,17 @@ export function IncidentsPage() {
               <TableCell>{row.model ?? ""}</TableCell>
               <TableCell>{row.errorKind ?? ""}</TableCell>
               <TableCell>{row.httpStatus ?? ""}</TableCell>
+              <TableCell className="max-w-md whitespace-pre-wrap">{row.errorMessage ?? ""}</TableCell>
               <TableCell>{row.deviceId}</TableCell>
             </TableRow>
           ))}
         </TableBody>
       </Table>
+      {moreFailures ? (
+        <Button type="button" variant="outline" className="mt-3" onClick={() => void load("failures")}>
+          更早
+        </Button>
+      ) : null}
       <h2 className="mt-8 mb-2 text-base font-semibold">告警</h2>
       <Table>
         <TableHeader>
@@ -135,6 +187,11 @@ export function IncidentsPage() {
           ))}
         </TableBody>
       </Table>
+      {moreAlerts ? (
+        <Button type="button" variant="outline" className="mt-3" onClick={() => void load("alerts")}>
+          更早
+        </Button>
+      ) : null}
     </div>
   );
 }

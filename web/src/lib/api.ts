@@ -1,13 +1,3 @@
-const TOKEN_KEY = "hoshimiToken";
-
-export function readToken() {
-  return sessionStorage.getItem(TOKEN_KEY) || "";
-}
-
-export function writeToken(value: string) {
-  sessionStorage.setItem(TOKEN_KEY, value.trim());
-}
-
 export class ApiError extends Error {
   status: number;
 
@@ -18,9 +8,7 @@ export class ApiError extends Error {
 }
 
 export async function getJson<T>(path: string): Promise<T> {
-  const response = await fetch(path, {
-    headers: { "X-Hoshi-Admin-Token": readToken() },
-  });
+  const response = await fetch(path);
   if (!response.ok) throw new ApiError(response.status);
   return response.json() as Promise<T>;
 }
@@ -28,7 +16,7 @@ export async function getJson<T>(path: string): Promise<T> {
 export async function putJson<T>(path: string, body: unknown): Promise<T> {
   const response = await fetch(path, {
     method: "PUT",
-    headers: { "Content-Type": "application/json", "X-Hoshi-Admin-Token": readToken() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   if (!response.ok) throw new ApiError(response.status);
@@ -62,6 +50,7 @@ export type TraceRow = {
   durationMs: number | null;
   deviceId: string | null;
   sessionId: string | null;
+  tags?: string[];
 };
 
 export type Span = {
@@ -77,6 +66,8 @@ export type Span = {
   n?: number;
   ttsFirstMs?: number;
   ttsTotalMs?: number;
+  errorMessage?: string;
+  stack?: string;
 };
 
 export type ModelCall = {
@@ -87,6 +78,8 @@ export type ModelCall = {
   completionTokens?: number;
   errorKind?: string;
   httpStatus?: number;
+  errorMessage?: string;
+  stack?: string;
   durationMs?: number;
   ttftMs?: number;
   temperature?: number;
@@ -108,6 +101,20 @@ export type TraceDetail = {
   sessionId?: string | null;
   spans: Span[];
   models: ModelCall[];
+  tags?: string[];
+};
+
+export type DeviceSession = {
+  sessionId: string;
+  name: string;
+  lastAt: string;
+  traces: number;
+};
+
+export type DeviceRow = {
+  deviceId: string;
+  lastAt: string;
+  sessions: DeviceSession[];
 };
 
 export type Scene = {
@@ -149,6 +156,8 @@ export type FailureRow = {
   model?: string;
   errorKind?: string;
   httpStatus?: number;
+  errorMessage?: string;
+  stack?: string;
 };
 
 export type AlertRow = {

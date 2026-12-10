@@ -7,6 +7,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { getJson, type Overview } from "@/lib/api";
 import { fmtMs, fmtNum } from "@/lib/format";
 import { featureText, purposeText } from "@/lib/labels";
+import { readCache, writeCache } from "@/lib/pageCache";
 
 function today() {
   return new Date().toISOString().slice(0, 10);
@@ -38,16 +39,21 @@ function DataTable({ title, columns, rows }: { title: string; columns: string[];
   );
 }
 
+type HomeCache = { from: string; to: string; overview: Overview };
+
 export function HomePage() {
-  const [from, setFrom] = useState(today);
-  const [to, setTo] = useState(today);
-  const [overview, setOverview] = useState<Overview | null>(null);
+  const cached = readCache<HomeCache>("overview");
+  const [from, setFrom] = useState(cached?.from ?? today);
+  const [to, setTo] = useState(cached?.to ?? today);
+  const [overview, setOverview] = useState<Overview | null>(cached?.overview ?? null);
   const [overviewError, setOverviewError] = useState("");
 
   async function loadOverview() {
     setOverviewError("");
     try {
-      setOverview(await getJson<Overview>(`/v1/overview?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`));
+      const data = await getJson<Overview>(`/v1/overview?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
+      setOverview(data);
+      writeCache("overview", { from, to, overview: data });
     } catch {
       setOverview(null);
       setOverviewError("读取失败");

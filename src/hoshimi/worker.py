@@ -40,7 +40,7 @@ def main() -> None:
     try:
         uvicorn.run(
             create_query_app(connections, settings),
-            host="0.0.0.0",
+            host="127.0.0.1",
             port=settings.worker_port,
         )
     finally:

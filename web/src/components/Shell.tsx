@@ -1,8 +1,6 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 
-import { Input } from "@/components/ui/input";
-import { readToken, writeToken } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 function navClass(active: boolean) {
@@ -14,6 +12,7 @@ function navClass(active: boolean) {
 
 function pageTitle(pathname: string) {
   if (pathname.startsWith("/settings")) return "设置";
+  if (pathname.startsWith("/devices")) return "设备";
   if (pathname.startsWith("/traces")) return "调用链";
   if (pathname.startsWith("/incidents")) return "异常";
   if (pathname.startsWith("/logs")) return "日志";
@@ -22,18 +21,21 @@ function pageTitle(pathname: string) {
 
 export function Shell({ children }: { children: ReactNode }) {
   const { pathname } = useLocation();
+  const onDevices = pathname.startsWith("/devices");
   const onTrace = pathname.startsWith("/traces");
   const onIncidents = pathname.startsWith("/incidents");
   const onLogs = pathname.startsWith("/logs");
   const onSettings = pathname.startsWith("/settings");
-  const [token, setToken] = useState(readToken);
 
   return (
     <div className="flex h-full">
       <aside className="flex w-44 shrink-0 flex-col border-r border-white/70 bg-white/60 px-2.5 py-4 backdrop-blur-md">
         <div className="px-2.5 pb-4 text-lg font-semibold tracking-tight text-[#4458b8]">星见</div>
-        <Link to="/" className={navClass(!onTrace && !onIncidents && !onLogs && !onSettings)}>
+        <Link to="/" className={navClass(!onDevices && !onTrace && !onIncidents && !onLogs && !onSettings)}>
           总览
+        </Link>
+        <Link to="/devices" className={navClass(onDevices)}>
+          设备
         </Link>
         <Link to="/traces" className={navClass(onTrace)}>
           调用链
@@ -49,17 +51,8 @@ export function Shell({ children }: { children: ReactNode }) {
         </Link>
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-12 items-center justify-between border-b border-white/70 bg-white/40 px-4 backdrop-blur-md">
+        <header className="flex h-12 items-center border-b border-white/70 bg-white/40 px-4 backdrop-blur-md">
           <div className="text-base font-semibold">{pageTitle(pathname)}</div>
-          <Input
-            type="password"
-            placeholder="管理密钥"
-            autoComplete="off"
-            className="w-56"
-            value={token}
-            onChange={(event) => setToken(event.target.value)}
-            onBlur={() => writeToken(token)}
-          />
         </header>
         {children}
       </div>

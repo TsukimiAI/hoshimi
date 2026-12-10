@@ -7,9 +7,10 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from hoshimi.config import Settings, admin_authorized
+from hoshimi.config import Settings
 from hoshimi.mapping import operation_name, retrieval_source
 from hoshimi.runtime_settings import effective_settings, public_settings, save_settings
+from hoshimi.validate import parse_at
 
 STATIC_DIR = Path(__file__).with_name("static")
 TRACE_LIMIT = 50
@@ -169,16 +170,21 @@ def _latency(conn, start: date, end: date) -> list[dict[str, Any]]:
     return rows
 
 
-def incidents(conn, start: date, end: date) -> dict[str, Any]:
+def _before_clause() -> str:
+    return "(%s::timestamptz IS NULL OR at < %s::timestamptz)"
+
+
+def incidents(conn, start: date, end: date, crash_before=None, failure_before=None) -> dict[str, Any]:
     crashes = conn.execute(
         f"""
         SELECT at, device_id, app_version, props
         FROM events
         WHERE name = 'app_crash' AND {DAY_SPAN} AND {EVAL_FILTER}
+          AND {_before_clause()}
         ORDER BY at DESC
-        LIMIT {INCIDENT_LIMIT}
+        LIMIT {INCIDENT_LIMIT + 1}
         """,
-        (start, end),
+        (start, end, crash_before, crash_before),
     ).fetchall()
     failures = conn.execute(
         f"""
@@ -187,11 +193,16 @@ def incidents(conn, start: date, end: date) -> dict[str, Any]:
         WHERE name = 'model_result'
           AND (props->>'ok')::boolean IS FALSE
           AND {DAY_SPAN} AND {EVAL_FILTER}
+          AND {_before_clause()}
         ORDER BY at DESC
-        LIMIT {INCIDENT_LIMIT}
+        LIMIT {INCIDENT_LIMIT + 1}
         """,
-        (start, end),
+        (start, end, failure_before, failure_before),
     ).fetchall()
+    more_crashes = len(crashes) > INCIDENT_LIMIT
+    more_failures = len(failures) > INCIDENT_LIMIT
+    crashes = crashes[:INCIDENT_LIMIT]
+    failures = failures[:INCIDENT_LIMIT]
     crash_rows = []
     for at, device_id, app_version, props in crashes:
         body = _props(props)
@@ -217,20 +228,28 @@ def incidents(conn, start: date, end: date) -> dict[str, Any]:
                 "model": body.get("model"),
                 "errorKind": body.get("errorKind"),
                 "httpStatus": body.get("httpStatus"),
+                "errorMessage": body.get("errorMessage"),
+                "stack": body.get("stack"),
             }
         )
-    return {"crashes": crash_rows, "failures": failure_rows}
+    return {
+        "crashes": crash_rows,
+        "failures": failure_rows,
+        "moreCrashes": more_crashes,
+        "moreFailures": more_failures,
+    }
 
 
-def list_alerts(conn, start: date, end: date) -> list[dict[str, Any]]:
+def list_alerts(conn, start: date, end: date, before=None, limit: int = INCIDENT_LIMIT) -> list[dict[str, Any]]:
     rows = conn.execute(
         f"""
         SELECT at, rule, subject, payload
         FROM alert_log
-        WHERE {DAY_SPAN}
+        WHERE {DAY_SPAN} AND {_before_clause()}
         ORDER BY at DESC
+        LIMIT %s
         """,
-        (start, end),
+        (start, end, before, before, limit),
     ).fetchall()
     listed = []
     for at, rule, subject, payload in rows:
@@ -247,9 +266,127 @@ def list_alerts(conn, start: date, end: date) -> list[dict[str, Any]]:
     return listed
 
 
-def list_traces(conn, device_id: str | None, session_id: str | None) -> list[dict[str, Any]]:
-    rows = conn.execute(
+TAG_ORDER = ("chat", "desk", "live", "tts", "screen", "vision", "transcribe", "wechat", "knowledge", "tool")
+
+TAG_EXPR = {
+    "chat": "bool_or((name = 'span' AND props->>'span' = 'turn') OR (name = 'model_result' AND props->>'purpose' = 'chat'))",
+    "desk": "bool_or((name = 'span' AND props->>'span' = 'canvas') OR (name = 'model_result' AND props->>'purpose' = 'desk'))",
+    "live": "bool_or((name = 'span' AND props->>'span' = 'asr') OR (name = 'feature' AND props->>'feature' = 'voice_session'))",
+    "tts": "bool_or(name = 'span' AND props->>'span' = 'tts')",
+    "screen": "bool_or(name = 'feature' AND props->>'feature' = 'screen_glance')",
+    "vision": "bool_or((name = 'span' AND props->>'span' = 'vision') OR (name = 'model_result' AND props->>'purpose' = 'vision'))",
+    "transcribe": "bool_or(session_id = 'transcribe')",
+    "wechat": "bool_or(session_id = 'wechat' OR (name = 'span' AND props->>'span' IN ('wechat_read', 'wechat_model')) OR (name = 'feature' AND props->>'feature' IN ('wechat_sync', 'wechat_watch')))",
+    "knowledge": "bool_or(name = 'span' AND props->>'span' = 'knowledge')",
+    "tool": "bool_or(name = 'span' AND props->>'span' = 'tool')",
+}
+
+
+def _mark_tag(flags: set[str], name: str, session_id: str | None, props: dict[str, Any]) -> None:
+    span = props.get("span")
+    purpose = props.get("purpose")
+    feature = props.get("feature")
+    if (name == "span" and span == "turn") or (name == "model_result" and purpose == "chat"):
+        flags.add("chat")
+    if (name == "span" and span == "canvas") or (name == "model_result" and purpose == "desk"):
+        flags.add("desk")
+    if (name == "span" and span == "asr") or (name == "feature" and feature == "voice_session"):
+        flags.add("live")
+    if name == "span" and span == "tts":
+        flags.add("tts")
+    if name == "feature" and feature == "screen_glance":
+        flags.add("screen")
+    if (name == "span" and span == "vision") or (name == "model_result" and purpose == "vision"):
+        flags.add("vision")
+    if session_id == "transcribe":
+        flags.add("transcribe")
+    if session_id == "wechat" or (name == "span" and span in ("wechat_read", "wechat_model")) or (
+        name == "feature" and feature in ("wechat_sync", "wechat_watch")
+    ):
+        flags.add("wechat")
+    if name == "span" and span == "knowledge":
+        flags.add("knowledge")
+    if name == "span" and span == "tool":
+        flags.add("tool")
+
+
+def ordered_tags(flags: set[str]) -> list[str]:
+    return [key for key in TAG_ORDER if key in flags]
+
+
+def session_name(session_id: str, desk: bool) -> str:
+    if session_id == "wechat":
+        return "微信"
+    if session_id == "transcribe":
+        return "转写"
+    if desk:
+        return "工作台"
+    return "对话"
+
+
+def list_devices(conn) -> list[dict[str, Any]]:
+    device_rows = conn.execute(
         """
+        SELECT device_id, max(at)
+        FROM events
+        GROUP BY device_id
+        ORDER BY max(at) DESC
+        """
+    ).fetchall()
+    session_rows = conn.execute(
+        """
+        SELECT device_id,
+               session_id,
+               count(DISTINCT trace_id) FILTER (WHERE trace_id IS NOT NULL)::int,
+               max(at),
+               bool_or(
+                 (name = 'span' AND props->>'span' = 'canvas')
+                 OR (name = 'model_result' AND props->>'purpose' = 'desk')
+               )
+        FROM events
+        WHERE session_id IS NOT NULL
+          AND session_id <> ''
+          AND session_id NOT LIKE 'eval:%%'
+        GROUP BY device_id, session_id
+        ORDER BY max(at) DESC
+        """
+    ).fetchall()
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for device_id, session_id, traces, at, desk in session_rows:
+        grouped.setdefault(device_id, []).append(
+            {
+                "sessionId": session_id,
+                "name": session_name(session_id, bool(desk)),
+                "lastAt": at.isoformat(),
+                "traces": traces,
+            }
+        )
+    return [
+        {"deviceId": device_id, "lastAt": at.isoformat(), "sessions": grouped.get(device_id, [])}
+        for device_id, at in device_rows
+    ]
+
+
+def list_traces(
+    conn,
+    device_id: str | None,
+    session_id: str | None,
+    tags: list[str] | None = None,
+    before_at=None,
+    before_id: str | None = None,
+    limit: int = TRACE_LIMIT,
+) -> list[dict[str, Any]]:
+    selected = [key for key in TAG_ORDER if key in set(tags or [])]
+    tag_select = ",\n".join(f"{TAG_EXPR[key]} AS tag_{key}" for key in TAG_ORDER)
+    conditions = [TAG_EXPR[key] for key in selected]
+    params: list[Any] = [device_id or "", device_id or "", session_id or "", session_id or ""]
+    if before_at is not None:
+        conditions.append("(min(at) < %s OR (min(at) = %s AND trace_id < %s))")
+        params.extend([before_at, before_at, before_id or ""])
+    having = ("HAVING " + " AND ".join(conditions)) if conditions else ""
+    params.append(limit)
+    rows = conn.execute(
+        f"""
         SELECT trace_id,
                min(at),
                bool_and(
@@ -271,29 +408,35 @@ def list_traces(conn, device_id: str | None, session_id: str | None) -> list[dic
                  END
                ),
                min(device_id),
-               min(session_id)
+               min(session_id),
+               {tag_select}
         FROM events
         WHERE trace_id IS NOT NULL
           AND (%s = '' OR device_id = %s)
           AND (%s = '' OR session_id = %s)
         GROUP BY trace_id
-        ORDER BY min(at) DESC
+        {having}
+        ORDER BY min(at) DESC, trace_id DESC
         LIMIT %s
         """,
-        (device_id or "", device_id or "", session_id or "", session_id or "", TRACE_LIMIT),
+        params,
     ).fetchall()
-    return [
-        {
-            "traceId": row[0],
-            "startedAt": row[1].isoformat(),
-            "ok": row[2],
-            "tokens": row[3],
-            "durationMs": row[4],
-            "deviceId": row[5],
-            "sessionId": row[6],
-        }
-        for row in rows
-    ]
+    listed = []
+    for row in rows:
+        flags = {key for key, marked in zip(TAG_ORDER, row[7:], strict=True) if marked}
+        listed.append(
+            {
+                "traceId": row[0],
+                "startedAt": row[1].isoformat(),
+                "ok": row[2],
+                "tokens": row[3],
+                "durationMs": row[4],
+                "deviceId": row[5],
+                "sessionId": row[6],
+                "tags": ordered_tags(flags),
+            }
+        )
+    return listed
 
 
 def trace_detail(conn, trace_id: str) -> dict[str, Any]:
@@ -309,11 +452,13 @@ def trace_detail(conn, trace_id: str) -> dict[str, Any]:
     spans = []
     models = []
     session_id = None
+    flags: set[str] = set()
     for name, at, row_session, props in rows:
         if row_session and not str(row_session).startswith("eval:") and session_id is None:
             session_id = row_session
         if isinstance(props, str):
             props = json.loads(props)
+        _mark_tag(flags, name, row_session, props)
         if name == "span" and "offsetMs" in props:
             span = {
                 "span": props.get("span"),
@@ -327,7 +472,7 @@ def trace_detail(conn, trace_id: str) -> dict[str, Any]:
                 "tool": props.get("tool"),
                 "at": at.isoformat(),
             }
-            for key in ("n", "ttsFirstMs", "ttsTotalMs"):
+            for key in ("n", "ttsFirstMs", "ttsTotalMs", "errorMessage", "stack"):
                 if key in props:
                     span[key] = props.get(key)
             spans.append(span)
@@ -344,12 +489,12 @@ def trace_detail(conn, trace_id: str) -> dict[str, Any]:
                 "httpStatus": props.get("httpStatus"),
                 "at": at.isoformat(),
             }
-            for key in ("ttftMs", "temperature", "enableSearch", "cachedTokens"):
+            for key in ("ttftMs", "temperature", "enableSearch", "cachedTokens", "errorMessage", "stack"):
                 if key in props:
                     model[key] = props.get(key)
             models.append(model)
     spans.sort(key=lambda item: (_num(item["offsetMs"]) or 0, _num(item["seq"]) or 0))
-    return {"traceId": trace_id, "sessionId": session_id, "spans": spans, "models": models}
+    return {"traceId": trace_id, "sessionId": session_id, "spans": spans, "models": models, "tags": ordered_tags(flags)}
 
 
 def _clip(value: str | None) -> str:
@@ -358,26 +503,26 @@ def _clip(value: str | None) -> str:
     return value[:80]
 
 
-def list_logs(conn, start: date, end: date) -> list[dict[str, Any]]:
+def list_logs(conn, start: date, end: date, before=None, limit: int = LOG_LIMIT) -> list[dict[str, Any]]:
     scenes = conn.execute(
         f"""
         SELECT at, trace_id, device_id, session_id, user_text
         FROM scenes
-        WHERE {DAY_SPAN} AND {EVAL_FILTER}
+        WHERE {DAY_SPAN} AND {EVAL_FILTER} AND {_before_clause()}
         ORDER BY at DESC
-        LIMIT {LOG_LIMIT}
+        LIMIT %s
         """,
-        (start, end),
+        (start, end, before, before, limit),
     ).fetchall()
     replay_rows = conn.execute(
         f"""
         SELECT at, trace_id, device_id, session_id, kind, tool, source, output, args, body_text
         FROM replays
-        WHERE {DAY_SPAN} AND {EVAL_FILTER}
+        WHERE {DAY_SPAN} AND {EVAL_FILTER} AND {_before_clause()}
         ORDER BY at DESC
-        LIMIT {LOG_LIMIT}
+        LIMIT %s
         """,
-        (start, end),
+        (start, end, before, before, limit),
     ).fetchall()
     rows: list[dict[str, Any]] = []
     for at, trace_id, device_id, session_id, user_text in scenes:
@@ -405,8 +550,46 @@ def list_logs(conn, start: date, end: date) -> list[dict[str, Any]]:
                 "preview": f"{label} {clipped}".strip() if label else clipped,
             }
         )
+    event_rows = conn.execute(
+        f"""
+        SELECT at, trace_id, device_id, session_id, name, props
+        FROM events
+        WHERE {DAY_SPAN} AND {EVAL_FILTER} AND {_before_clause()}
+          AND (
+            name = 'app_crash'
+            OR (name = 'span' AND (props->>'ok')::boolean IS FALSE AND coalesce(props->>'errorMessage', '') <> '')
+          )
+        ORDER BY at DESC
+        LIMIT %s
+        """,
+        (start, end, before, before, limit),
+    ).fetchall()
+    for at, trace_id, device_id, session_id, name, props in event_rows:
+        body = _props(props)
+        if name == "app_crash":
+            rows.append(
+                {
+                    "at": at.isoformat(),
+                    "traceId": trace_id,
+                    "deviceId": device_id,
+                    "sessionId": session_id,
+                    "kind": "crash",
+                    "preview": _clip(str(body.get("reason") or body.get("stack") or "")),
+                }
+            )
+            continue
+        rows.append(
+            {
+                "at": at.isoformat(),
+                "traceId": trace_id,
+                "deviceId": device_id,
+                "sessionId": session_id,
+                "kind": str(body.get("span") or "span"),
+                "preview": _clip(str(body.get("errorMessage") or "")),
+            }
+        )
     rows.sort(key=lambda item: item["at"], reverse=True)
-    return rows[:LOG_LIMIT]
+    return rows[:limit]
 
 
 def replays(conn, trace_id: str) -> dict[str, Any]:
@@ -455,13 +638,18 @@ def replays(conn, trace_id: str) -> dict[str, Any]:
     }
 
 
+def _cursor(raw: str):
+    if not raw:
+        return None
+    parsed = parse_at(raw)
+    if parsed is None:
+        raise HTTPException(status_code=400)
+    return parsed
+
+
 def create_query_app(pool, settings: Settings) -> FastAPI:
     app = FastAPI()
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
-    def require_admin(request: Request) -> None:
-        if not admin_authorized(request.headers.get("x-hoshi-admin-token"), settings):
-            raise HTTPException(status_code=401)
 
     @app.get("/")
     def index_page() -> FileResponse:
@@ -483,6 +671,10 @@ def create_query_app(pool, settings: Settings) -> FastAPI:
     def settings_notifications_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    @app.get("/devices")
+    def devices_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
     @app.get("/traces")
     def traces_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
@@ -494,49 +686,47 @@ def create_query_app(pool, settings: Settings) -> FastAPI:
 
     @app.get("/v1/incidents")
     def incidents_route(
-        request: Request,
         start: date = Query(alias="from"),
         end: date = Query(alias="to"),
+        crash_before: str = Query(default="", alias="crashBefore"),
+        failure_before: str = Query(default="", alias="failureBefore"),
     ) -> dict[str, Any]:
-        require_admin(request)
         if end < start:
             raise HTTPException(status_code=400)
         with pool.connection() as conn:
-            return incidents(conn, start, end)
+            return incidents(conn, start, end, _cursor(crash_before), _cursor(failure_before))
 
     @app.get("/v1/alerts")
     def alerts_route(
-        request: Request,
         start: date = Query(alias="from"),
         end: date = Query(alias="to"),
+        before: str = "",
     ) -> dict[str, Any]:
-        require_admin(request)
         if end < start:
             raise HTTPException(status_code=400)
         with pool.connection() as conn:
-            return {"alerts": list_alerts(conn, start, end)}
+            rows = list_alerts(conn, start, end, _cursor(before), INCIDENT_LIMIT + 1)
+        return {"alerts": rows[:INCIDENT_LIMIT], "more": len(rows) > INCIDENT_LIMIT}
 
     @app.get("/v1/logs")
     def logs_route(
-        request: Request,
         start: date = Query(alias="from"),
         end: date = Query(alias="to"),
+        before: str = "",
     ) -> dict[str, Any]:
-        require_admin(request)
         if end < start:
             raise HTTPException(status_code=400)
         with pool.connection() as conn:
-            return {"logs": list_logs(conn, start, end)}
+            rows = list_logs(conn, start, end, _cursor(before), LOG_LIMIT + 1)
+        return {"logs": rows[:LOG_LIMIT], "more": len(rows) > LOG_LIMIT}
 
     @app.get("/v1/settings")
-    def settings_get(request: Request) -> dict[str, Any]:
-        require_admin(request)
+    def settings_get() -> dict[str, Any]:
         with pool.connection() as conn:
             return public_settings(effective_settings(conn, settings))
 
     @app.put("/v1/settings")
     async def settings_put(request: Request) -> dict[str, Any]:
-        require_admin(request)
         try:
             payload = await request.json()
         except Exception as error:
@@ -550,37 +740,40 @@ def create_query_app(pool, settings: Settings) -> FastAPI:
 
     @app.get("/v1/overview")
     def overview_route(
-        request: Request,
         start: date = Query(alias="from"),
         end: date = Query(alias="to"),
     ) -> dict[str, Any]:
-        require_admin(request)
         if end < start:
             raise HTTPException(status_code=400)
         with pool.connection() as conn:
             return overview(conn, start, end)
 
+    @app.get("/v1/devices")
+    def devices_route() -> dict[str, Any]:
+        with pool.connection() as conn:
+            return {"devices": list_devices(conn)}
+
     @app.get("/v1/traces")
     def traces_route(
-        request: Request,
         device_id: str = Query(default="", alias="deviceId"),
         session_id: str = Query(default="", alias="sessionId"),
+        tag: list[str] = Query(default=[]),
+        before: str = "",
+        before_id: str = Query(default="", alias="beforeId"),
     ) -> dict[str, Any]:
-        require_admin(request)
         if not device_id and not session_id:
             raise HTTPException(status_code=400)
         with pool.connection() as conn:
-            return {"traces": list_traces(conn, device_id, session_id)}
+            rows = list_traces(conn, device_id, session_id, tag, _cursor(before), before_id, TRACE_LIMIT + 1)
+        return {"traces": rows[:TRACE_LIMIT], "more": len(rows) > TRACE_LIMIT}
 
     @app.get("/v1/traces/{trace_id}")
-    def trace_route(trace_id: str, request: Request) -> dict[str, Any]:
-        require_admin(request)
+    def trace_route(trace_id: str) -> dict[str, Any]:
         with pool.connection() as conn:
             return trace_detail(conn, trace_id)
 
     @app.get("/v1/replays/{trace_id}")
-    def replay_route(trace_id: str, request: Request) -> dict[str, Any]:
-        require_admin(request)
+    def replay_route(trace_id: str) -> dict[str, Any]:
         with pool.connection() as conn:
             return replays(conn, trace_id)
 

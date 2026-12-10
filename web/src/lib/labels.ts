@@ -32,6 +32,24 @@ export function purposeText(value: string | null | undefined) {
   return PURPOSE_TEXT[value] ?? value;
 }
 
+export const TAGS: [string, string][] = [
+  ["chat", "对话"],
+  ["desk", "工作台"],
+  ["live", "实时"],
+  ["tts", "播报"],
+  ["screen", "看屏幕"],
+  ["vision", "看图"],
+  ["transcribe", "转写"],
+  ["wechat", "微信"],
+  ["knowledge", "知识库"],
+  ["tool", "工具"],
+];
+
+export function tagText(value: string | null | undefined) {
+  if (!value) return "";
+  return TAGS.find(([key]) => key === value)?.[1] ?? value;
+}
+
 export function isSharedSession(sessionId: string | null | undefined) {
   return sessionId === "wechat" || sessionId === "transcribe";
 }

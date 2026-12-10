@@ -20,11 +20,11 @@ def client(producer: MemoryProducer, current: Settings | None = None) -> TestCli
     return TestClient(create_app(current or settings(), producer))
 
 
-def test_rejects_admin_token_and_accepts_ingest_token():
+def test_rejects_wrong_token_and_accepts_ingest_token():
     producer = MemoryProducer()
     api = client(producer)
     body = {"events": [event()]}
-    assert api.post("/", json=body, headers={"X-Hoshi-Telemetry-Token": "admin-token"}).status_code == 401
+    assert api.post("/", json=body, headers={"X-Hoshi-Telemetry-Token": "wrong-token"}).status_code == 401
     assert api.post("/", json=body, headers={"X-Hoshi-Telemetry-Token": "ingest-token"}).status_code == 204
     assert producer.sent[0]["id"] == "e1"
 

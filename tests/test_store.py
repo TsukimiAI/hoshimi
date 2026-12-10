@@ -1,26 +1,42 @@
 import os
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 import psycopg
 import pytest
+from psycopg import sql
 
 from hoshimi.alerts import collect, dispatch, retain
 from hoshimi.config import Settings
 from hoshimi.db import apply_schema
-from hoshimi.queries import incidents, list_logs, list_traces, overview, trace_detail
+from hoshimi.queries import incidents, list_devices, list_logs, list_traces, overview, trace_detail
 from hoshimi.runtime_settings import effective_settings, public_settings, save_settings, validate_settings
 from hoshimi.store import apply_event
 
-DATABASE_URL = os.environ.get(
-    "HOSHIMI_DATABASE_URL",
-    "postgresql://hoshimi:hoshimi@localhost:5433/hoshimi",
-)
+def database_url() -> str:
+    raw = os.environ.get("HOSHIMI_TEST_DATABASE_URL", "").strip() or "postgresql://hoshimi:hoshimi@localhost:5433/hoshimi_test"
+    name = urlparse(raw).path.lstrip("/").split("/")[0]
+    if name == "hoshimi" or not name.replace("_", "").isalnum():
+        raise RuntimeError("测试不能连接观测库")
+    return raw
+
+
+DATABASE_URL = database_url()
+
+
+def ensure_test_database(url: str) -> None:
+    parsed = urlparse(url)
+    name = parsed.path.lstrip("/").split("/")[0]
+    admin = parsed._replace(path="/postgres").geturl()
+    with psycopg.connect(admin, autocommit=True) as connection:
+        exists = connection.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone()
+        if exists is None:
+            connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
 
 
 def settings(**overrides) -> Settings:
     values = dict(
         telemetry_token="ingest-token",
-        admin_token="admin-token",
         kafka_bootstrap="localhost:9092",
         database_url=DATABASE_URL,
         kafka_topic="hoshi.telemetry",
@@ -73,6 +89,7 @@ def event(**overrides):
 @pytest.fixture()
 def conn():
     try:
+        ensure_test_database(DATABASE_URL)
         connection = psycopg.connect(DATABASE_URL)
     except psycopg.OperationalError as error:
         pytest.skip(str(error))
@@ -180,7 +197,33 @@ def test_overview_and_trace_keep_eval_and_model_calls_apart(conn):
     assert detail["sessionId"] == "s1"
     assert detail["models"][0]["ttftMs"] == 12
     assert "offsetMs" not in detail["models"][0]
-    assert list_traces(conn, "dev", "")[0]["ok"] is True
+    assert detail["tags"] == ["chat"]
+    listed = list_traces(conn, "dev", "")
+    assert listed[0]["ok"] is True
+    assert listed[0]["tags"] == ["chat"]
+
+
+def test_devices_list_sessions_and_skip_eval(conn):
+    apply_event(conn, event(id="solo", name="app_start", deviceId="solo", traceId=None, sessionId=None, props={"voice": True}))
+    apply_event(
+        conn,
+        event(
+            id="wx",
+            name="span",
+            deviceId="dev",
+            sessionId="wechat",
+            traceId="tw",
+            props={"span": "wechat_model", "seq": 1, "offsetMs": 0, "durationMs": 5, "ok": False},
+        ),
+    )
+    apply_event(conn, event(id="ev", sessionId="eval:9", traceId="te"))
+    conn.commit()
+    devices = {row["deviceId"]: row for row in list_devices(conn)}
+    assert devices["solo"]["sessions"] == []
+    wechat = devices["dev"]["sessions"]
+    assert [row["sessionId"] for row in wechat] == ["wechat"]
+    assert wechat[0]["name"] == "微信"
+    assert list_traces(conn, "dev", "", ["wechat"])[0]["traceId"] == "tw"
 
 
 def test_crash_alert_sends_once(conn, monkeypatch):

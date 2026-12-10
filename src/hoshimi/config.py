@@ -26,7 +26,6 @@ def _float(name: str, default: float) -> float:
 @dataclass(frozen=True)
 class Settings:
     telemetry_token: str
-    admin_token: str
     kafka_bootstrap: str
     database_url: str
     kafka_topic: str
@@ -48,13 +47,8 @@ class Settings:
 
 
 def load_settings() -> Settings:
-    telemetry = _required("HOSHIMI_TELEMETRY_TOKEN")
-    admin = _required("HOSHIMI_ADMIN_TOKEN")
-    if telemetry == admin:
-        raise SystemExit("上报密钥和管理密钥不能相同")
     return Settings(
-        telemetry_token=telemetry,
-        admin_token=admin,
+        telemetry_token=_required("HOSHIMI_TELEMETRY_TOKEN"),
         kafka_bootstrap=os.environ.get("HOSHIMI_KAFKA_BOOTSTRAP", "localhost:9092").strip(),
         database_url=os.environ.get(
             "HOSHIMI_DATABASE_URL",
@@ -80,8 +74,4 @@ def load_settings() -> Settings:
 
 
 def ingest_authorized(header: str | None, settings: Settings) -> bool:
-    return bool(header) and header == settings.telemetry_token and header != settings.admin_token
-
-
-def admin_authorized(header: str | None, settings: Settings) -> bool:
-    return bool(header) and header == settings.admin_token and header != settings.telemetry_token
+    return bool(header) and header == settings.telemetry_token

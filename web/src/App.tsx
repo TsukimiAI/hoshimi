@@ -1,6 +1,7 @@
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 
 import { Shell } from "@/components/Shell";
+import { DevicesPage } from "@/pages/DevicesPage";
 import { HomePage } from "@/pages/HomePage";
 import { IncidentsPage } from "@/pages/IncidentsPage";
 import { LogsPage } from "@/pages/LogsPage";
@@ -14,6 +15,7 @@ export function App() {
       <Shell>
         <Routes>
           <Route path="/" element={<HomePage />} />
+          <Route path="/devices" element={<DevicesPage />} />
           <Route path="/incidents" element={<IncidentsPage />} />
           <Route path="/logs" element={<LogsPage />} />
           <Route path="/settings" element={<SettingsPage />} />
