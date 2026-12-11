@@ -13,6 +13,7 @@ function navClass(active: boolean) {
 function pageTitle(pathname: string) {
   if (pathname.startsWith("/settings")) return "设置";
   if (pathname.startsWith("/devices")) return "设备";
+  if (pathname.startsWith("/eval")) return "评测";
   if (pathname.startsWith("/traces")) return "调用链";
   if (pathname.startsWith("/incidents")) return "异常";
   if (pathname.startsWith("/logs")) return "日志";
@@ -22,6 +23,7 @@ function pageTitle(pathname: string) {
 export function Shell({ children }: { children: ReactNode }) {
   const { pathname } = useLocation();
   const onDevices = pathname.startsWith("/devices");
+  const onEval = pathname.startsWith("/eval");
   const onTrace = pathname.startsWith("/traces");
   const onIncidents = pathname.startsWith("/incidents");
   const onLogs = pathname.startsWith("/logs");
@@ -31,11 +33,14 @@ export function Shell({ children }: { children: ReactNode }) {
     <div className="flex h-full">
       <aside className="flex w-44 shrink-0 flex-col border-r border-white/70 bg-white/60 px-2.5 py-4 backdrop-blur-md">
         <div className="px-2.5 pb-4 text-lg font-semibold tracking-tight text-[#4458b8]">星见</div>
-        <Link to="/" className={navClass(!onDevices && !onTrace && !onIncidents && !onLogs && !onSettings)}>
+        <Link to="/" className={navClass(!onDevices && !onEval && !onTrace && !onIncidents && !onLogs && !onSettings)}>
           总览
         </Link>
         <Link to="/devices" className={navClass(onDevices)}>
           设备
+        </Link>
+        <Link to="/eval" className={navClass(onEval)}>
+          评测
         </Link>
         <Link to="/traces" className={navClass(onTrace)}>
           调用链

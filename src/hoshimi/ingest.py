@@ -60,6 +60,10 @@ def create_app(settings: Settings, producer: Producer) -> FastAPI:
         logger.info("接收 %s 条", len(events))
         return Response(status_code=204)
 
+    @app.get("/health")
+    async def health() -> Response:
+        return Response(status_code=204)
+
     return app
 
 
