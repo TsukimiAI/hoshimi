@@ -4,9 +4,10 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from hoshimi.auth import query_authorized, same_token, set_session
 from hoshimi.config import Settings
 from hoshimi.mapping import operation_name, retrieval_source
 from hoshimi.runtime_settings import effective_settings, public_settings, save_settings
@@ -647,9 +648,108 @@ def _cursor(raw: str):
     return parsed
 
 
+def list_eval_candidates(conn, limit: int = 50) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        f"""
+        SELECT at, trace_id, text
+        FROM (
+          SELECT DISTINCT ON (btrim(user_text))
+                 at, trace_id, btrim(user_text) AS text
+          FROM scenes
+          WHERE {EVAL_FILTER}
+            AND btrim(coalesce(user_text, '')) <> ''
+          ORDER BY btrim(user_text), at DESC
+        ) picked
+        ORDER BY at DESC
+        LIMIT %s
+        """,
+        (limit,),
+    ).fetchall()
+    return [
+        {"at": at.isoformat(), "traceId": trace_id or "", "text": text}
+        for at, trace_id, text in rows
+    ]
+
+
+def list_eval_runs(conn, limit: int = 20) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT props->>'experimentId', max(at)
+        FROM events
+        WHERE name = 'eval_case' AND props->>'experimentId' IS NOT NULL
+        GROUP BY props->>'experimentId'
+        ORDER BY max(at) DESC
+        LIMIT %s
+        """,
+        (limit,),
+    ).fetchall()
+    return [{"experimentId": experiment_id, "at": at.isoformat()} for experiment_id, at in rows if experiment_id]
+
+
+def eval_regressions(conn, earlier: str, later: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT prev.props->>'suite',
+               prev.props->>'case',
+               prev.props->>'assertion',
+               prev.trace_id,
+               nxt.trace_id
+        FROM events prev
+        JOIN events nxt
+          ON nxt.name = 'eval_case'
+         AND nxt.props->>'experimentId' = %s
+         AND nxt.props->>'suite' = prev.props->>'suite'
+         AND nxt.props->>'case' = prev.props->>'case'
+         AND nxt.props->>'assertion' = prev.props->>'assertion'
+        WHERE prev.name = 'eval_case'
+          AND prev.props->>'experimentId' = %s
+          AND prev.props->>'passed' = 'true'
+          AND nxt.props->>'passed' = 'false'
+        ORDER BY prev.props->>'suite', prev.props->>'case', prev.props->>'assertion'
+        """,
+        (later, earlier),
+    ).fetchall()
+    return [
+        {
+            "suite": suite,
+            "case": case_id,
+            "assertion": assertion,
+            "fromTraceId": from_trace or "",
+            "toTraceId": to_trace or "",
+        }
+        for suite, case_id, assertion, from_trace, to_trace in rows
+    ]
+
+
 def create_query_app(pool, settings: Settings) -> FastAPI:
     app = FastAPI()
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.middleware("http")
+    async def require_query_token(request: Request, call_next):
+        if request.url.path.startswith("/v1/") and request.url.path != "/v1/session":
+            if not query_authorized(request, settings):
+                return Response(status_code=401)
+        return await call_next(request)
+
+    @app.get("/health")
+    def health() -> Response:
+        with pool.connection() as conn:
+            conn.execute("SELECT 1")
+        return Response(status_code=204)
+
+    @app.post("/v1/session")
+    async def session(request: Request) -> Response:
+        try:
+            payload = await request.json()
+        except Exception as error:
+            raise HTTPException(status_code=400) from error
+        token = payload.get("token") if isinstance(payload, dict) else None
+        if not isinstance(token, str) or not same_token(token, settings.query_token):
+            return Response(status_code=401)
+        response = Response(status_code=204)
+        set_session(response, token)
+        return response
 
     @app.get("/")
     def index_page() -> FileResponse:
@@ -673,6 +773,10 @@ def create_query_app(pool, settings: Settings) -> FastAPI:
 
     @app.get("/devices")
     def devices_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/eval")
+    def eval_page() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
     @app.get("/traces")
@@ -752,6 +856,30 @@ def create_query_app(pool, settings: Settings) -> FastAPI:
     def devices_route() -> dict[str, Any]:
         with pool.connection() as conn:
             return {"devices": list_devices(conn)}
+
+    @app.get("/v1/eval/candidates")
+    def eval_candidates_route() -> dict[str, Any]:
+        with pool.connection() as conn:
+            return {"candidates": list_eval_candidates(conn)}
+
+    @app.get("/v1/eval/runs")
+    def eval_runs_route() -> dict[str, Any]:
+        with pool.connection() as conn:
+            return {"runs": list_eval_runs(conn)}
+
+    @app.get("/v1/eval/regressions")
+    def eval_regressions_route(
+        earlier: str = Query(default=""),
+        later: str = Query(default=""),
+    ) -> dict[str, Any]:
+        with pool.connection() as conn:
+            if not earlier or not later:
+                runs = list_eval_runs(conn, 2)
+                if len(runs) < 2:
+                    return {"earlier": earlier, "later": later, "rows": []}
+                later = later or runs[0]["experimentId"]
+                earlier = earlier or runs[1]["experimentId"]
+            return {"earlier": earlier, "later": later, "rows": eval_regressions(conn, earlier, later)}
 
     @app.get("/v1/traces")
     def traces_route(

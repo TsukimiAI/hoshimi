@@ -9,9 +9,20 @@ from psycopg import sql
 from hoshimi.alerts import collect, dispatch, retain
 from hoshimi.config import Settings
 from hoshimi.db import apply_schema
-from hoshimi.queries import incidents, list_devices, list_logs, list_traces, overview, trace_detail
+from hoshimi.queries import (
+    eval_regressions,
+    incidents,
+    list_devices,
+    list_eval_candidates,
+    list_eval_runs,
+    list_logs,
+    list_traces,
+    overview,
+    trace_detail,
+)
 from hoshimi.runtime_settings import effective_settings, public_settings, save_settings, validate_settings
-from hoshimi.store import apply_event
+from hoshimi.partitions import partition_name
+from hoshimi.store import DUPLICATE, INSERTED, REJECTED, apply_event
 
 def database_url() -> str:
     raw = os.environ.get("HOSHIMI_TEST_DATABASE_URL", "").strip() or "postgresql://hoshimi:hoshimi@localhost:5433/hoshimi_test"
@@ -37,10 +48,13 @@ def ensure_test_database(url: str) -> None:
 def settings(**overrides) -> Settings:
     values = dict(
         telemetry_token="ingest-token",
+        query_token="query-token",
         kafka_bootstrap="localhost:9092",
         database_url=DATABASE_URL,
         kafka_topic="hoshi.telemetry",
+        kafka_partitions=3,
         consumer_group="hoshimi-test",
+        dlq_attempts=5,
         webhook="http://example.test/hook",
         event_retain_days=180,
         text_retain_days=30,
@@ -54,6 +68,7 @@ def settings(**overrides) -> Settings:
         empty_rate=0.5,
         silence_seconds=3600,
         ingest_port=8081,
+        worker_host="127.0.0.1",
         worker_port=8082,
     )
     values.update(overrides)
@@ -103,8 +118,8 @@ def conn():
 
 
 def test_duplicate_insert_does_not_double_count(conn):
-    assert apply_event(conn, event()) is True
-    assert apply_event(conn, event()) is False
+    assert apply_event(conn, event()) == INSERTED
+    assert apply_event(conn, event()) == DUPLICATE
     conn.commit()
     count, tokens = conn.execute("SELECT count(*), sum(prompt_tokens) FROM daily").fetchone()
     assert count == 1
@@ -135,6 +150,62 @@ def test_scene_text_stays_out_of_events(conn):
     assert conn.execute("SELECT user_text, reply FROM scenes").fetchone() == ("你好", "在")
 
 
+def test_eval_regression_lists_pass_to_fail(conn):
+    def case(event_id, at, experiment, passed, trace):
+        return event(
+            id=event_id,
+            at=at,
+            name="eval_case",
+            traceId=trace,
+            sessionId=f"eval:{experiment}",
+            props={
+                "suite": "turns",
+                "case": "g-weather",
+                "assertion": "web_search",
+                "passed": passed,
+                "experimentId": experiment,
+            },
+        )
+
+    apply_event(conn, case("a", "2026-12-08T01:00:00+00:00", "eval-old", True, "trace-old"))
+    apply_event(conn, case("b", "2026-12-08T02:00:00+00:00", "eval-new", False, "trace-new"))
+    conn.commit()
+    runs = list_eval_runs(conn)
+    assert [item["experimentId"] for item in runs] == ["eval-new", "eval-old"]
+    rows = eval_regressions(conn, "eval-old", "eval-new")
+    assert rows == [
+        {
+            "suite": "turns",
+            "case": "g-weather",
+            "assertion": "web_search",
+            "fromTraceId": "trace-old",
+            "toTraceId": "trace-new",
+        }
+    ]
+
+
+def test_eval_candidates_skip_empty_dup_and_eval(conn):
+    def scene(event_id, at, text, session, trace):
+        return event(
+            id=event_id,
+            at=at,
+            name="scene",
+            traceId=trace,
+            sessionId=session,
+            props={"user": text, "reply": "在", "purpose": "chat", "ok": True},
+        )
+
+    apply_event(conn, scene("s1", "2026-12-08T01:00:00+00:00", "猫砂怎么清理", "chat-1", "t-old"))
+    apply_event(conn, scene("s2", "2026-12-08T03:00:00+00:00", " 猫砂怎么清理 ", "chat-1", "t-new"))
+    apply_event(conn, scene("s3", "2026-12-08T02:00:00+00:00", "   ", "chat-1", "t-blank"))
+    apply_event(conn, scene("s4", "2026-12-08T04:00:00+00:00", "今天上海天气怎么样", "eval:run", "t-eval"))
+    conn.commit()
+    rows = list_eval_candidates(conn)
+    assert rows == [
+        {"at": "2026-12-08T03:00:00+00:00", "traceId": "t-new", "text": "猫砂怎么清理"}
+    ]
+
+
 def test_eval_session_is_stored_but_not_counted(conn):
     apply_event(conn, event(sessionId="eval:run-1"))
     conn.commit()
@@ -143,16 +214,25 @@ def test_eval_session_is_stored_but_not_counted(conn):
     assert conn.execute("SELECT count(*) FROM daily").fetchone()[0] == 0
 
 
+def test_bad_timestamp_is_rejected(conn):
+    assert apply_event(conn, event(at="not-a-time")) == REJECTED
+    assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+
+
 def test_retain_keeps_daily_counts(conn):
-    old = (datetime.now(timezone.utc) - timedelta(days=200)).isoformat()
-    apply_event(conn, event(id="old", at=old))
+    cutoff = datetime.now(timezone.utc) - timedelta(days=180)
+    old_at = cutoff.replace(day=1, hour=0, minute=0, second=0, microsecond=0) - timedelta(days=32)
+    name = partition_name(old_at)
+    apply_event(conn, event(id="old", at=old_at.isoformat()))
     conn.commit()
+    assert conn.execute("SELECT to_regclass(%s)", (name,)).fetchone()[0] is not None
     conn.execute(
         "INSERT INTO alert_log (at, rule, subject, payload) VALUES (%s, 'crash_devices', '1.0.0', '{}'::jsonb)",
-        (datetime.now(timezone.utc) - timedelta(days=200),),
+        (old_at,),
     )
     conn.commit()
     retain(conn, settings(event_retain_days=180, text_retain_days=30))
+    assert conn.execute("SELECT to_regclass(%s)", (name,)).fetchone()[0] is None
     assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM alert_log").fetchone()[0] == 0
     assert conn.execute("SELECT count(*) FROM device_days").fetchone()[0] == 1

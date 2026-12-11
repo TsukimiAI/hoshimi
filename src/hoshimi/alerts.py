@@ -5,6 +5,7 @@ import httpx
 from psycopg.types.json import Json
 
 from hoshimi.config import Settings
+from hoshimi.partitions import drop_expired
 
 logger = logging.getLogger("hoshimi.alerts")
 EVAL_FILTER = "(session_id IS NULL OR session_id NOT LIKE 'eval:%%')"
@@ -206,10 +207,7 @@ def dispatch(conn, settings: Settings) -> None:
 
 
 def retain(conn, settings: Settings) -> None:
-    conn.execute(
-        "DELETE FROM events WHERE at < now() - make_interval(days => %s)",
-        (settings.event_retain_days,),
-    )
+    drop_expired(conn, settings.event_retain_days)
     conn.execute(
         "DELETE FROM scenes WHERE at < now() - make_interval(days => %s)",
         (settings.text_retain_days,),

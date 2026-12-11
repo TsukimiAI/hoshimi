@@ -1,10 +1,17 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+import psycopg
 from psycopg.types.json import Json
 
+from hoshimi.partitions import ensure_month
 from hoshimi.validate import parse_at
+
+Outcome = Literal["inserted", "duplicate", "rejected"]
+INSERTED: Outcome = "inserted"
+DUPLICATE: Outcome = "duplicate"
+REJECTED: Outcome = "rejected"
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SCENE_HIDDEN = ("user", "reply")
@@ -38,10 +45,22 @@ def _text(props: dict[str, Any], key: str) -> str | None:
     return None
 
 
-def apply_event(conn, event: dict[str, Any]) -> bool:
-    at = parse_at(event["at"])
+def apply_event(conn, event: dict[str, Any]) -> Outcome:
+    at = parse_at(event.get("at"))
     if at is None:
-        return False
+        return REJECTED
+    try:
+        with conn.transaction():
+            return _apply(conn, event, at)
+    except psycopg.errors.CheckViolation as error:
+        if "no partition" not in str(error).lower():
+            raise
+    ensure_month(conn, at)
+    with conn.transaction():
+        return _apply(conn, event, at)
+
+
+def _apply(conn, event: dict[str, Any], at: datetime) -> Outcome:
     inserted = conn.execute(
         """
         INSERT INTO events (
@@ -49,7 +68,7 @@ def apply_event(conn, event: dict[str, Any]) -> bool:
         ) VALUES (
           %s, %s, now(), %s, %s, %s, %s, %s, %s, %s, %s, %s
         )
-        ON CONFLICT (id) DO NOTHING
+        ON CONFLICT (id, at) DO NOTHING
         RETURNING id
         """,
         (
@@ -67,11 +86,11 @@ def apply_event(conn, event: dict[str, Any]) -> bool:
         ),
     ).fetchone()
     if inserted is None:
-        return False
+        return DUPLICATE
     _insert_body(conn, event, at)
     if not is_eval(event):
         _count_day(conn, event, at)
-    return True
+    return INSERTED
 
 
 def _insert_body(conn, event: dict[str, Any], at: datetime) -> None:

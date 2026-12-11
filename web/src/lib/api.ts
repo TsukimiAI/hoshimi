@@ -7,20 +7,41 @@ export class ApiError extends Error {
   }
 }
 
-export async function getJson<T>(path: string): Promise<T> {
-  const response = await fetch(path);
+let onUnauthorized: (() => void) | null = null;
+
+export function setUnauthorizedListener(listener: (() => void) | null) {
+  onUnauthorized = listener;
+}
+
+async function read<T>(response: Response): Promise<T> {
+  if (response.status === 401) onUnauthorized?.();
   if (!response.ok) throw new ApiError(response.status);
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
 
+export async function getJson<T>(path: string): Promise<T> {
+  return read(await fetch(path));
+}
+
+export async function postJson<T>(path: string, body: unknown): Promise<T> {
+  return read(
+    await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  );
+}
+
 export async function putJson<T>(path: string, body: unknown): Promise<T> {
-  const response = await fetch(path, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) throw new ApiError(response.status);
-  return response.json() as Promise<T>;
+  return read(
+    await fetch(path, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  );
 }
 
 export type Overview = {

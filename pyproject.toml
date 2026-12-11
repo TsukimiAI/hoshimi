@@ -22,7 +22,7 @@ hoshimi-worker = "hoshimi.worker:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-hoshimi = ["schema.sql", "static/*", "static/**/*"]
+hoshimi = ["migrations/*.sql", "static/*", "static/**/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
