@@ -8,6 +8,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from hoshimi.auth import query_authorized, same_token, set_session
+from hoshimi.labels import LabelRejected, create_label, delete_label, list_labels
 from hoshimi.config import Settings
 from hoshimi.mapping import operation_name, retrieval_source
 from hoshimi.runtime_settings import effective_settings, public_settings, save_settings
@@ -861,6 +862,30 @@ def create_query_app(pool, settings: Settings) -> FastAPI:
     def eval_candidates_route() -> dict[str, Any]:
         with pool.connection() as conn:
             return {"candidates": list_eval_candidates(conn)}
+
+    @app.get("/v1/eval/labels")
+    def eval_labels_route() -> dict[str, Any]:
+        with pool.connection() as conn:
+            return {"labels": list_labels(conn)}
+
+    @app.post("/v1/eval/labels")
+    async def eval_labels_create(request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception as error:
+            raise HTTPException(status_code=400) from error
+        with pool.connection() as conn:
+            try:
+                return create_label(conn, body)
+            except LabelRejected as error:
+                raise HTTPException(status_code=error.status, detail=error.detail) from error
+
+    @app.delete("/v1/eval/labels/{label_id}")
+    def eval_labels_delete(label_id: str) -> Response:
+        with pool.connection() as conn:
+            if not delete_label(conn, label_id):
+                raise HTTPException(status_code=404)
+        return Response(status_code=204)
 
     @app.get("/v1/eval/runs")
     def eval_runs_route() -> dict[str, Any]:

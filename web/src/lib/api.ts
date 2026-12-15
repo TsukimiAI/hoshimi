@@ -34,6 +34,14 @@ export async function postJson<T>(path: string, body: unknown): Promise<T> {
   );
 }
 
+export async function deleteJson(path: string): Promise<void> {
+  await read(
+    await fetch(path, {
+      method: "DELETE",
+    }),
+  );
+}
+
 export async function putJson<T>(path: string, body: unknown): Promise<T> {
   return read(
     await fetch(path, {
