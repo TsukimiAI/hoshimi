@@ -9,6 +9,7 @@ from psycopg import sql
 from hoshimi.alerts import collect, dispatch, retain
 from hoshimi.config import Settings
 from hoshimi.db import apply_schema
+from hoshimi.labels import LabelRejected, create_label, delete_label, list_labels
 from hoshimi.queries import (
     eval_regressions,
     incidents,
@@ -110,7 +111,7 @@ def conn():
         pytest.skip(str(error))
     apply_schema(connection)
     connection.execute(
-        "TRUNCATE events, scenes, replays, device_days, daily, daily_versions, alert_sent, alert_log, app_settings RESTART IDENTITY"
+        "TRUNCATE events, scenes, replays, device_days, daily, daily_versions, alert_sent, alert_log, app_settings, eval_labels RESTART IDENTITY"
     )
     connection.commit()
     yield connection
@@ -410,3 +411,78 @@ def test_settings_keep_only_differences(conn):
     payload["fail_rate"] = 1.5
     with pytest.raises(ValueError):
         validate_settings(payload)
+
+
+def _label_scene(conn, trace: str, text: str) -> None:
+    apply_event(
+        conn,
+        event(
+            id=f"scene-{trace}",
+            name="scene",
+            traceId=trace,
+            sessionId="chat-1",
+            props={"user": text, "reply": "在", "purpose": "chat", "ok": True},
+        ),
+    )
+    conn.commit()
+
+
+def test_eval_label_saves_turn_and_kb(conn):
+    _label_scene(conn, "trace-1", "猫砂怎么清理")
+    saved = create_label(
+        conn,
+        {
+            "traceId": "trace-1",
+            "kind": "turn",
+            "text": "猫砂怎么清理",
+            "corpus": "none",
+            "expect": {"knowledgeDetail": "无相关文档"},
+        },
+    )
+    assert saved["id"] == "turn-trace-1"
+    kb = create_label(
+        conn,
+        {
+            "traceId": "trace-1",
+            "kind": "kb",
+            "text": "猫砂怎么清理",
+            "docTitle": "养猫手册",
+            "docText": "猫砂需要每天清理。",
+            "expect": {"expectDocTitle": "养猫手册"},
+        },
+    )
+    assert kb["id"] == "kb-trace-1"
+    assert [item["kind"] for item in list_labels(conn)] == ["turn", "kb"]
+
+
+def test_eval_label_rejects_duplicate_and_rewritten_text(conn):
+    _label_scene(conn, "trace-1", "猫砂怎么清理")
+    body = {
+        "traceId": "trace-1",
+        "kind": "turn",
+        "text": "猫砂怎么清理",
+        "corpus": "none",
+        "expect": {"memoryEmpty": True},
+    }
+    create_label(conn, body)
+    with pytest.raises(LabelRejected) as duplicated:
+        create_label(conn, body)
+    assert duplicated.value.status == 409
+    with pytest.raises(LabelRejected) as rewritten:
+        create_label(conn, {**body, "kind": "kb", "text": "改过的句子", "expect": {"expectEmpty": True}})
+    assert rewritten.value.status == 400
+
+
+def test_eval_label_delete(conn):
+    _label_scene(conn, "trace-1", "猫砂怎么清理")
+    create_label(
+        conn,
+        {
+            "traceId": "trace-1",
+            "kind": "kb",
+            "text": "猫砂怎么清理",
+            "expect": {"expectEmpty": True},
+        },
+    )
+    assert delete_label(conn, "kb-trace-1") is True
+    assert list_labels(conn) == []
